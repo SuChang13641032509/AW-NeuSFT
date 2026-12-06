@@ -12,6 +12,9 @@ import cv2
 import log
 import json
 import copy
+import math
+import re
+import time
 import torch
 import numpy as np
 from PIL import Image
@@ -93,6 +96,57 @@ def resize_and_crop_like_clip(image, target_size=224):
     return cropped
 
 
+
+def _project_attention_heads(concat_last, o_proj_weight, num_heads, head_dim):
+    """Project each head with its own W_O column block: [B, Nh, H]."""
+    if concat_last.ndim != 2 or concat_last.shape[-1] != num_heads * head_dim:
+        raise ValueError("Invalid concatenated attention-head shape")
+    if o_proj_weight.ndim != 2 or o_proj_weight.shape[1] != num_heads * head_dim:
+        raise ValueError("Invalid o_proj.weight shape")
+    heads = concat_last.float().reshape(concat_last.shape[0], num_heads, head_dim)
+    blocks = o_proj_weight.detach().float().reshape(o_proj_weight.shape[0], num_heads, head_dim)
+    # n is the head index, h is the output hidden coordinate. Do not index h as n.
+    return torch.einsum('bnd,hnd->bnh', heads, blocks)
+
+
+def _attention_gamma(down_weight, projected_heads):
+    """Eq. (6)-(8), with down_weight [H,d] and projected_heads [Nh,H]."""
+    weight = down_weight.float()
+    heads = projected_heads.to(device=weight.device, dtype=torch.float32)
+    if weight.ndim != 2 or heads.ndim != 2 or heads.shape[1] != weight.shape[0]:
+        raise ValueError("FFN-column/head hidden dimensions do not match")
+    if not torch.isfinite(weight).all() or not torch.isfinite(heads).all():
+        raise ValueError("Non-finite attention-coupling input")
+    norms = heads.norm(p=2, dim=1)
+    total = norms.sum()
+    if total.item() == 0:
+        return torch.zeros(weight.shape[1], device=weight.device), torch.zeros_like(norms)
+    alpha = norms / total
+    denom = weight.norm(p=2, dim=0)[:, None] * norms[None, :]
+    beta = (weight.T @ heads.T) / denom.clamp_min(torch.finfo(torch.float32).tiny)
+    beta = torch.where(denom > 0, beta, torch.zeros_like(beta)).clamp(-1.0, 1.0)
+    return (beta @ alpha).clamp(-1.0, 1.0), alpha
+
+
+def _global_topk_mask(scores, top_k):
+    """Eq. (10)-(11): exact global identities, positive scores, sum normalization."""
+    if scores.ndim != 2 or not torch.isfinite(scores).all():
+        raise ValueError("Expected a finite [layers, intermediate_size] score matrix")
+    if not isinstance(top_k, int) or top_k <= 0 or top_k > scores.numel():
+        raise ValueError("top_k must lie within the global neuron count")
+    flat = scores.float().flatten()
+    indices = torch.argsort(flat, descending=True, stable=True)[:top_k]
+    selected = flat[indices]
+    # The paper is ambiguous when TopK contains negatives. Refuse that case rather
+    # than change the denominator or silently return fewer than K neurons.
+    if not (selected > 0).all():
+        raise ValueError(f"Only {int((flat > 0).sum())} positive scores; cannot form positive Top-{top_k}")
+    coefficients = selected / selected.sum()
+    mask = torch.zeros_like(flat)
+    mask[indices] = coefficients
+    return indices, mask.reshape_as(scores)
+
+
 class trainer:
     def __init__(self, args):
         self.args = args
@@ -106,137 +160,139 @@ class trainer:
         self.logger = logger
         logger.info(args)
 
-   # ===================== 钩子：在 o_proj 输入处捕获每个 head 的原始子向量 =====================
+    # Scoring hooks run on one teacher-forced prefix ending immediately before
+    # the target noun's first subtoken. FFN and attention share that same forward.
     def _capture_head_inputs_llava(self, layer_idx, module, args, kwargs=None):
-        """
-        hook o_proj 的 forward_pre_hook：args[0] 形如 [B, T, num_heads*head_dim]，
-        即所有 head 拼接后、W_O 投影前的张量。
-        论文公式(6)(7)需要 a~_{h,-1}^l = a_{h,-1}^l W_O。
-        注意：调用方需保证本次前向的最后一个 token 就是目标名词 token，
-        这样 [:,-1,:] 才与 Q 的 noun_pos 对齐。
-        """
-        if not args:
-            return
-        attn_concat = args[0]
-        if attn_concat.dim() != 3:
-            return
+        if not args or args[0].ndim != 3 or args[0].shape[0] != 1:
+            raise ValueError("AW-NeuSFT localization requires batch size 1")
+        attn = self.model.model.layers[layer_idx].self_attn
+        num_heads = getattr(attn, 'num_heads', self.model.config.num_attention_heads)
+        head_dim = getattr(attn, 'head_dim', self.model.config.hidden_size // num_heads)
+        projected = _project_attention_heads(args[0][:, -1, :], module.weight, num_heads, head_dim)
+        for head_idx in range(num_heads):
+            self.head_outputs[(layer_idx, head_idx)] = [projected[:, head_idx, :].detach().cpu()]
 
-        attn_module = self.model.model.layers[layer_idx].self_attn
-        num_heads = attn_module.num_heads
-        head_dim = getattr(attn_module, 'head_dim', None)
-        if head_dim is None:
-            head_dim = attn_module.hidden_size // num_heads
+    def _capture_ffn_inputs_llava(self, layer_idx, module, args):
+        if not args or args[0].ndim != 3 or args[0].shape[0] != 1:
+            raise ValueError("Expected down_proj input [1,T,intermediate_size]")
+        activation = args[0].detach()
+        # This is SiLU(gate_proj(z)) * up_proj(z), not gate activation alone.
+        self.ffn_inputs[layer_idx] = activation[0, -1, :].float().cpu()
+        if getattr(self.args, 'cal_activations', False):
+            image_tokens = activation.shape[1] - self._scoring_prefix_length + 1
+            start = self._image_placeholder_position
+            end = start + image_tokens
+            if image_tokens <= 0 or end > activation.shape[1]:
+                raise ValueError("Could not infer the expanded image-token interval")
+            self.patch_activations[layer_idx] = activation[0, start:end, :].float().cpu()
 
-        B, T, H = attn_concat.shape
-        if H != num_heads * head_dim:
-            return
-
-        # 取最后一个 token（调用方保证它是目标名词 token）
-        last_tok = attn_concat[:, -1, :].view(B, num_heads, head_dim)   # [B, Nh, Dh]
-
-        # W_O = o_proj.weight: [H_out, num_heads*head_dim]
-        W_O = attn_module.o_proj.weight.detach()                        # [H, Nh*Dh]
-        W_O_heads = W_O.view(W_O.shape[0], num_heads, head_dim)         # [H, Nh, Dh]
-
-        for h in range(num_heads):
-            a_h = last_tok[:, h, :]                                     # [B, Dh]
-            W_O_h = W_O_heads[:, h, :]                                  # [H, Dh]
-            # a~_h = a_h @ W_O_h^T  -> [B, H]
-            a_h_proj = torch.einsum('bd,od->bo', a_h, W_O_h)
-            key = (layer_idx, h)
-            self.head_outputs.setdefault(key, []).append(a_h_proj.detach().cpu())
-
-   # ===================== 注意力头重要性：论文公式(6) 归一化 L2 =====================
     def compute_head_importance(self):
-        if not self.head_outputs:
-            return {}
-        head_l2 = {}
-        for (layer_idx, head_idx), outputs_list in self.head_outputs.items():
-            if not outputs_list:
-                continue
-            all_out = torch.cat(outputs_list, dim=0)                  # [B, H]
-            head_l2[(layer_idx, head_idx)] = all_out.norm(p=2, dim=-1).mean().item()
-
-        # 按层做归一化：alpha_h = ||a~_h||_2 / sum_r ||a~_r||_2   —— 论文公式(6)
-        layer_heads = {}
-        for (l, h), v in head_l2.items():
-            layer_heads.setdefault(l, []).append((h, v))
-
         alpha = {}
-        for l, heads in layer_heads.items():
-            denom = sum(v for _, v in heads) + 1e-8
-            for h, v in heads:
-                alpha[(l, h)] = v / denom
+        for layer_idx, layer in enumerate(self.model.model.layers):
+            count = getattr(layer.self_attn, 'num_heads', self.model.config.num_attention_heads)
+            values = []
+            for head_idx in range(count):
+                snapshots = self.head_outputs.get((layer_idx, head_idx))
+                if snapshots is None or len(snapshots) != 1 or snapshots[0].shape != (1, layer.mlp.down_proj.weight.shape[0]):
+                    raise RuntimeError("Missing or invalid same-forward attention-head snapshot")
+                values.append(snapshots[0][0].float().norm(p=2))
+            norms = torch.stack(values)
+            total = norms.sum()
+            weights = norms / total if total.item() > 0 else torch.zeros_like(norms)
+            for head_idx, value in enumerate(weights):
+                alpha[(layer_idx, head_idx)] = value.item()
         return alpha
 
-    # ===================== 论文公式(7)(8)(9) 的严格实现 =====================
     def compute_attention_weighted_scores(self, raw_scores, alpha, head_dict, w_out_col, lam=1.0):
-        """
-        论文 Section 3.B (修改后的公式版本)：
-          (6) alpha_h^l  = ||a~_h||_2 / sum_r ||a~_r||_2            —— 由 compute_head_importance 给出
-          (7) beta_{i,h}^l = cos( (W_out^l)_{:,i},  a~_{h,-1}^l )   —— (W_out^l)_{:,i} 是 down_proj 的第 i 列
-          (8) gamma_i^l = sum_h alpha_h^l * beta_{i,h}^l
-          (9) s_{i,j}^l = Q^l(i,j) * (1 + lam * gamma_i^l)
-        注：论文式(9)本身不带 lam；lam 是实际训练时的缩放系数，默认取 1.0 更贴近论文。
+        """Compatibility API for Eq. (6)-(9); accepts a tensor or per-layer list."""
+        if lam != 1.0:
+            raise ValueError("The published Eq. (9) requires lam=1")
+        final = raw_scores.float().clone()
+        for layer_idx in range(raw_scores.shape[0]):
+            keys = sorted(k for k in head_dict if k[0] == layer_idx)
+            if not keys:
+                raise RuntimeError(f"Missing attention heads at layer {layer_idx}")
+            heads = torch.stack([head_dict[key][-1].reshape(-1).float() for key in keys])
+            gamma, expected_alpha = _attention_gamma(w_out_col[layer_idx].T, heads)
+            actual_alpha = torch.tensor([alpha[key] for key in keys])
+            if not torch.allclose(actual_alpha, expected_alpha.cpu(), atol=1e-6, rtol=1e-5):
+                raise ValueError("Head weights and head vectors come from different snapshots")
+            final[layer_idx] = raw_scores[layer_idx].float() * (1.0 + gamma.to(final.device))
+        if not torch.isfinite(final).all():
+            raise ValueError("Non-finite neuron contribution score")
+        return final
 
-        参数:
-          raw_scores       : [num_layers, num_neurons]       式(5) 的 Q^l(i,j)
-          alpha            : {(layer, head): alpha_h^l}
-          head_dict        : {(layer, head): [tensor(B, H)]} —— 由 _capture_head_inputs_llava 填入
-          w_out_col        : [num_layers, num_neurons, H]    FFN 的 down_proj 权重的转置（即每行是一个列向量 W_out[:, i]）
-        """
-        num_layers, num_neurons = raw_scores.shape
-        device = raw_scores.device
-        eps = 1e-8
-        final = raw_scores.clone().float()
-
-        # 按层聚合每个 head 的 (a~_h, alpha_h)
-        layer_cache = {}
-        for (l, h), weight in alpha.items():
-            if l not in layer_cache:
-                layer_cache[l] = ([], [])
-            try:
-                feat = head_dict[(l, h)][-1]                          # 最后一个 token 的 a~_h^l
-                feat = feat.squeeze(0).to(device).float()             # [H]
-                if feat.numel() == 0 or feat.norm() < eps:
-                    continue
-                layer_cache[l][0].append(feat)
-                layer_cache[l][1].append(weight)
-            except (KeyError, IndexError):
+    def _noun_anchors(self, generated_ids):
+        """Map noun character offsets to actual contextual generated token IDs."""
+        text = self.tokenizer.decode(generated_ids, skip_special_tokens=True,
+                                     clean_up_tokenization_spaces=False)
+        tokenized = self.annotator.tokenize(text.replace('.', ' '))
+        tagged = self.annotator.pos_tag(text.replace('.', ' '))
+        words = [word for sentence in tokenized for word in sentence] if tokenized and isinstance(tokenized[0], (list, tuple)) else tokenized
+        tags = [tag for sentence in tagged for tag in sentence] if tagged and isinstance(tagged[0], (list, tuple)) else tagged
+        if len(words) != len(tags):
+            raise RuntimeError("CoreNLP token and POS results are misaligned")
+        nouns = sorted(set(word for word, pos in zip(words, tags) if pos.startswith('N')))
+        prefixes = [self.tokenizer.decode(generated_ids[:i], skip_special_tokens=True,
+                                         clean_up_tokenization_spaces=False)
+                    for i in range(len(generated_ids) + 1)]
+        if any(not text.startswith(prefix) for prefix in prefixes):
+            raise RuntimeError("Tokenizer prefix decoding is not stable; noun alignment needs an explicit offset map")
+        anchors = []
+        for noun in nouns:
+            match = re.search(r'(?<!\w)' + re.escape(noun) + r'(?!\w)', text, flags=re.IGNORECASE)
+            if match is None:
                 continue
+            for pos in range(len(generated_ids)):
+                if len(prefixes[pos]) <= match.start() < len(prefixes[pos + 1]):
+                    anchors.append((noun, pos, int(generated_ids[pos])))
+                    break
+            else:
+                raise RuntimeError(f"Cannot align first subtoken of noun {noun!r}")
+        return text, anchors
 
-        for l in range(num_layers):
-            if l not in layer_cache or l >= w_out_col.shape[0]:
-                continue
-
-            head_feats, head_alphas = layer_cache[l]
-            if not head_feats:
-                continue
-
-            # W_out_col^l: [num_neurons, H] (由 down_proj.T 得到，第 i 行即 W_out[:, i])
-            W_out_l = w_out_col[l].to(device).float()
-            W_norm = W_out_l.norm(p=2, dim=1).clamp_min(eps)            # [d]
-
-            gamma = torch.zeros(num_neurons, device=device, dtype=torch.float32)
-
-            for feat, alpha_h in zip(head_feats, head_alphas):
-                feat = feat.to(device).float()                         # [H]
-                feat_norm = feat.norm(p=2).clamp_min(eps)
-
-                # 公式(7): β = cos(W_out 的第 i 列, a~_h)
-                dot = torch.matmul(W_out_l, feat)                      # [d]
-                beta = dot / (W_norm * feat_norm)                      # [d]
-                beta = torch.clamp(beta, -0.999, 0.999)
-
-                # 公式(8): γ += α_h · β_{i,h}
-                gamma += alpha_h * beta
-
-            # 公式(9): s = Q · (1 + λ·γ)
-            q = raw_scores[l].float()
-            final[l] = q * (1.0 + lam * gamma)
-
-        final = torch.nan_to_num(final, nan=0.0, posinf=0.0, neginf=0.0)
-        return final.half()
+    def _score_llava_noun(self, generated_ids, noun_position, target_token_id, image_tensor):
+        if int(getattr(self.model.config, 'pretraining_tp', 1)) != 1:
+            raise ValueError("Localization requires pretraining_tp=1 so o_proj/down_proj module hooks execute")
+        self.head_outputs, self.ffn_inputs, self.patch_activations = {}, {}, {}
+        suffix = torch.tensor(generated_ids[:noun_position], device=self.input_ids.device, dtype=self.input_ids.dtype)[None, :]
+        prefix = torch.cat((self.input_ids, suffix), dim=1)
+        self._scoring_prefix_length = prefix.shape[1]
+        placeholders = (self.input_ids[0] == -200).nonzero(as_tuple=False).flatten().tolist()
+        if len(placeholders) != 1:
+            raise ValueError("This localization path requires exactly one LLaVA image placeholder")
+        self._image_placeholder_position = placeholders[0]
+        hooks = []
+        try:
+            for layer_idx, layer in enumerate(self.model.model.layers):
+                hooks.append(layer.self_attn.o_proj.register_forward_pre_hook(partial(self._capture_head_inputs_llava, layer_idx)))
+                hooks.append(layer.mlp.down_proj.register_forward_pre_hook(partial(self._capture_ffn_inputs_llava, layer_idx)))
+            with torch.no_grad():
+                self.model(input_ids=prefix, images=image_tensor, use_cache=False, return_dict=True)
+        finally:
+            for hook in hooks:
+                hook.remove()
+        expected_layers = set(range(len(self.model.model.layers)))
+        captured_layers = {layer for layer, _ in self.head_outputs}
+        if set(self.ffn_inputs) != expected_layers or captured_layers != expected_layers:
+            raise RuntimeError("Some o_proj/down_proj hooks were bypassed; check pretraining_tp and the model's attention/MLP implementation")
+        scores, activations = [], []
+        with torch.no_grad():
+            output_weight = self.model.get_output_embeddings().weight
+            for layer_idx, layer in enumerate(self.model.model.layers):
+                weight = layer.mlp.down_proj.weight.detach().float()
+                activation = self.ffn_inputs[layer_idx].to(weight.device)
+                unembedding = output_weight[target_token_id].detach().to(device=weight.device, dtype=torch.float32)
+                raw = (unembedding @ weight) * activation
+                count = getattr(layer.self_attn, 'num_heads', self.model.config.num_attention_heads)
+                heads = torch.stack([self.head_outputs[(layer_idx, h)][0][0] for h in range(count)])
+                gamma, _ = _attention_gamma(weight, heads)
+                score = raw * (1.0 + gamma)
+                if not torch.isfinite(score).all():
+                    raise ValueError(f"Non-finite score at layer {layer_idx}")
+                scores.append(score.cpu())
+                activations.append(activation.cpu())
+        return torch.stack(scores), torch.stack(activations)
 
     # ===================== 每个名词单独保存 =====================
     def save_head_importance_for_noun(self, head_alpha, noun_dir):
@@ -502,343 +558,129 @@ class trainer:
                 break
 
     def find_mm_neurons(self, eval_data):
-        test_dataloader = DataLoader(eval_data, batch_size=self.args.bz, num_workers=1, pin_memory=True)
-        cnt = 0
+        """Paper Eq. (5)-(11), using a single representative image per mask.
+
+        Each noun directory is one independent localization result. Do not merge
+        different images/nouns to build a category mask; choose a representative
+        correctly answered image and that category's target noun directory.
+        """
+        if self.args.model_type != 'llava':
+            raise NotImplementedError("The published attention-coupled path is implemented for LLaVA only")
+        if int(self.args.bz) != 1:
+            raise ValueError("AW-NeuSFT neuron localization requires --bz 1")
+        test_dataloader = DataLoader(eval_data, batch_size=1, num_workers=1, pin_memory=True)
         self.model.eval()
-
-        if self.args.model_type == 'llava':
-            total_top_words = torch.load(f'{self.args.preparation_path}/llava_13b_neuron_tokens')
-            projection = [torch.load(f'{self.args.preparation_path}/llava_13b_layer_projection/layer_{layer}').cpu() for
-                          layer in tqdm(range(self.model.config.num_hidden_layers))]
-        elif self.args.model_type == 'instructblip':
-            total_top_words = torch.load(f'{self.args.preparation_path}/instructblip_7b_neuron_tokens')
-            projection = [
-                torch.load(f'{self.args.preparation_path}/instructblip_7b_layer_projection/layer_{layer}').cpu() for
-                layer in
-                tqdm(range(self.model.config.num_hidden_layers))]
-        elif self.args.model_type == 'mplug-owl2':
-            total_top_words = torch.load(f'{self.args.preparation_path}/mplug_owl2_7b_neuron_tokens')
-            projection = [torch.load(f'{self.args.preparation_path}/mplug_owl2_7b_layer_projection/layer_{layer}').cpu()
-                          for layer in
-                          tqdm(range(self.model.config.num_hidden_layers))]
-
-        # [NEW] 构造 W_out 列的集合：[L, d, H]，对应论文式(7)的 W_out^l 的第 i 列
-        # down_proj.weight 形状为 [H, d]，转置后形状为 [d, H]，其第 i 行正好是原矩阵的第 i 列
-        if self.args.model_type == 'llava':
-            w_out_col = torch.stack([
-                self.model.model.layers[l].mlp.down_proj.weight.detach().float().cpu().T
-                for l in range(self.model.config.num_hidden_layers)
-            ])
-            print(f'[NEW] W_out (column representation) stack shape: {w_out_col.shape}')
-        else:
-            w_out_col = None
-
-        import time
-        start = time.perf_counter()
-
-        for data in tqdm(test_dataloader):
-            cnt += 1
+        token_file = os.path.join(self.args.preparation_path, 'llava_13b_neuron_tokens')
+        total_top_words = torch.load(token_file, map_location='cpu') if os.path.isfile(token_file) else None
+        start_time, processed = time.perf_counter(), 0
+        for cnt, data in enumerate(tqdm(test_dataloader), start=1):
             if cnt < self.args.start:
                 continue
-
-            create_dir(f'{self.args.save_to}/{cnt}')
-
-            if self.args.cal_activations:
-                self.model.set_get_activations(self.patch_start, self.patch_end)
-
+            sample_dir = f'{self.args.save_to}/{cnt}'
+            create_dir(sample_dir)
             image, _ = self.process_batch(data)
-
-            image.save(f'{self.args.save_to}/{cnt}/original_image.png')
-
-            if self.args.model_type == 'llava':
-                # 1. 获取用于模型输入的图像张量（标准化后的）
-                result = self.image_processor.preprocess(image, return_tensors='pt')
-                image_tensor = result['pixel_values'][0]  # (3, 224, 224) 用于模型
-
-                # 2. 关键：获取用于热力图的原始图像张量
-                print(f"图像处理器返回的键: {list(result.keys())}")
-
-                if 'pixel' in result:
-                    img_tensor = result['pixel'][0]
-                    print(f"使用 'pixel' 键获取图像张量: {img_tensor.shape}")
-                elif 'original_pixel_values' in result:
-                    img_tensor = result['original_pixel_values'][0]
-                    print(f"使用 'original_pixel_values' 键获取图像张量: {img_tensor.shape}")
-                else:
-                    print("警告：未找到原始图像张量，使用原始图像创建")
-                    target_size = (224, 224)
-                    image = resize_and_crop_like_clip(image, target_size[0])
-                    img_array = np.array(image).astype(np.float32)
-                    img_tensor = torch.from_numpy(img_array)  # (H, W, C)
-                    print(f"从原始图像创建张量: {img_tensor.shape}")
-
-                if len(img_tensor.shape) == 4 and img_tensor.shape[0] == 1:
-                    img_tensor = img_tensor.squeeze(0)
-
-                print(f"最终图像张量形状: {img_tensor.shape}, 值范围: [{img_tensor.min():.3f}, {img_tensor.max():.3f}]")
-                print(image_tensor.shape)
-
-                stop_str = self.conv.sep if self.conv.sep_style != SeparatorStyle.TWO else self.conv.sep2
-                keywords = [stop_str]
-                stopping_criteria = KeywordsStoppingCriteria(keywords, self.tokenizer, self.input_ids)
-
-            elif self.args.model_type == 'instructblip':
-                image_tensor = self.processor.image_processor.preprocess(image, return_tensors='pt')['pixel_values'][0]
-                img_tensor = self.processor.image_processor.preprocess(image, return_tensors='pt')['pixel'][0]
-
-                stop_str = ""
-
-            elif self.args.model_type == 'mplug-owl2':
-                image_tensor = self.image_processor.preprocess(image, return_tensors='pt')['pixel_values'][0]
-                img_tensor = self.image_processor.preprocess(image, return_tensors='pt')['pixel'][0]
-
-                stop_str = self.conv.sep if self.conv.sep_style != SeparatorStyle.TWO else self.conv.sep2
-                keywords = [stop_str]
-                stopping_criteria = KeywordsStoppingCriteria(keywords, self.tokenizer, self.input_ids)
-
-            if self.args.shuffle:
-                self.model.set_shuffle()
-                idx = torch.randperm(self.image_token_len)
-                print(idx)
-                torch.save(idx.cpu(), f'{self.args.save_to}/{cnt}/idx')
-                idx_dict = {i: x.item() for i, x in enumerate(idx)}
-                idx_restore_dict = {x.item(): i for i, x in enumerate(idx)}
-                idx_restore = torch.tensor([idx_restore_dict[x] for x in range(self.image_token_len)])
-                self.model.set_idx(idx)
-
+            image.save(f'{sample_dir}/original_image.png')
+            pixels = self.image_processor.preprocess(image, return_tensors='pt')['pixel_values']
+            device = self.model.get_input_embeddings().weight.device
+            dtype = self.model.dtype if self.model.dtype.is_floating_point else torch.float16
+            pixels = pixels.to(device=device, dtype=dtype)
+            display = resize_and_crop_like_clip(image, 224)
+            img_tensor = torch.from_numpy(np.asarray(display).copy())
+            stop_str = self.conv.sep if self.conv.sep_style != SeparatorStyle.TWO else self.conv.sep2
+            stopping = KeywordsStoppingCriteria([stop_str], self.tokenizer, self.input_ids)
+            if getattr(self.args, 'shuffle', False):
+                raise ValueError("Image-token shuffling is an intervention and is disabled for paper neuron localization")
             with torch.no_grad():
-                if self.args.model_type == 'llava':
-                    output_ids = self.model.generate(
-                        self.input_ids,
-                        images=image_tensor.unsqueeze(0).half().cuda(),
-                        max_new_tokens=50,
-                        stopping_criteria=[stopping_criteria])
-
-                elif self.args.model_type == "instructblip":
-                    self.inputs = self.processor(images=image, text=self.prompt, return_tensors="pt")
-                    for k, v in self.inputs.items():
-                        self.inputs[k] = v.cuda()
-
-                    self.input_ids = self.inputs['input_ids']
-
-                    output_ids = self.model.generate(
-                        **self.inputs,
-                        max_new_tokens=50,
-                    )
-
-                elif self.args.model_type == 'mplug-owl2':
-                    output_ids = self.model.generate(
-                        self.input_ids,
-                        images=image_tensor.unsqueeze(0).half().cuda(),
-                        max_new_tokens=50,
-                        stopping_criteria=[stopping_criteria])
-
-                input_token_len = self.input_ids.shape[1]
-                print(output_ids[:, input_token_len:])
-                n_diff_input_output = (self.input_ids != output_ids[:, :input_token_len]).sum().item()
-                if n_diff_input_output > 0:
-                    print(f'[Warning] {n_diff_input_output} output_ids are not the same as the input_ids')
-
-                output_tokens = output_ids[:, input_token_len:]
-
-                outputs = self.tokenizer.batch_decode(output_tokens, skip_special_tokens=True)[0]
-                outputs = outputs.strip()
-                if self.args.model_type == 'llava' or self.args.model_type == 'mplug-owl2':
-                    if outputs.endswith(stop_str):
-                        outputs = outputs[:-len(stop_str)]
-                    outputs = outputs.strip()
-                print("outputs", outputs)
-                output_file = f'{self.args.save_to}/{cnt}/outputs.txt'
-                with open(output_file, 'w', encoding='utf-8') as f:
-                    f.write(outputs)
-                print(f"Outputs saved to: {output_file}")
-
-                output_tokens = output_tokens[0].cpu().tolist()
-                print(output_tokens)
-
-            if self.args.cal_activations:
-                last_activation = self.model.get_activations()
-                last_activation = torch.stack([torch.stack(x) for x in last_activation])
-                print(last_activation.shape)
-
-            tokenized_text = self.annotator.tokenize(outputs.replace('.', ' '))[0]
-            pos_tag = self.annotator.pos_tag(outputs.replace('.', ' '))[0]
-            nouns = list(set(word for word, pos in zip(tokenized_text, pos_tag) if pos.startswith('N')))
-            nouns.sort()
-
-            print(nouns)
-
-            noun_tokens = [x[0] for x in self.tokenizer.batch_encode_plus(nouns, add_special_tokens=False)['input_ids']]
-            noun_pos = []
-            new_nouns = []
-
-            for i, x in enumerate(noun_tokens):
-                if x in output_tokens:
-                    noun_pos.append(output_tokens.index(x))
-                    new_nouns.append(nouns[i])
-
-            nouns = new_nouns
-
-            with open(f'{self.args.save_to}/{cnt}/nouns.json', 'w+', encoding='utf-8') as f:
-                f.write(json.dumps(nouns, ensure_ascii=False))
-
-            torch.save(last_activation[noun_pos].cpu(), f'{self.args.save_to}/{cnt}/last_activation')
-
-            for j, (token, noun, pos) in enumerate(zip(noun_tokens, nouns, noun_pos)):
-                save_dir = f'{self.args.save_to}/{cnt}/noun_{noun}'
+                generated = self.model.generate(
+                    self.input_ids, images=pixels, max_new_tokens=50, do_sample=False,
+                    num_beams=1, stopping_criteria=[stopping],
+                    return_dict_in_generate=True, output_scores=True)
+            if not hasattr(generated, 'scores') or not hasattr(generated, 'sequences'):
+                raise RuntimeError("LLaVA generate must support return_dict_in_generate and output_scores")
+            new_count = len(generated.scores)
+            if new_count == 0:
+                raise RuntimeError("The model generated no answer tokens")
+            # Works for both legacy (prompt+answer) and newer (answer-only) LLaVA.
+            generated_ids = generated.sequences[0, -new_count:].detach().cpu().tolist()
+            outputs, anchors = self._noun_anchors(generated_ids)
+            caption = outputs.strip()
+            if stop_str and caption.endswith(stop_str):
+                caption = caption[:-len(stop_str)].strip()
+            with open(f'{sample_dir}/outputs.txt', 'w', encoding='utf-8') as handle:
+                handle.write(caption)
+            with open(f'{sample_dir}/nouns.json', 'w', encoding='utf-8') as handle:
+                json.dump([noun for noun, _, _ in anchors], handle, ensure_ascii=False)
+            noun_activations = []
+            for noun, noun_position, token_id in anchors:
+                save_dir = f'{sample_dir}/noun_{noun}'
                 create_dir(save_dir)
-
-                # ===================== 为当前名词注册 o_proj 的 pre-hook =====================
-                self.head_outputs = {}
-                hooks = []
-                for layer_idx, layer in enumerate(self.model.model.layers):
-                    attn = getattr(layer, 'self_attn', None)
-                    if attn is not None and hasattr(attn, 'o_proj'):
-                        h = attn.o_proj.register_forward_pre_hook(
-                            partial(self._capture_head_inputs_llava, layer_idx)
-                        )
-                        hooks.append(h)
-
-                # ===== 关键修改：第二次前向喂 “prompt + 生成到名词 token 的前缀” =====
-                # 使本次前向的最后一个 token 就是目标名词 token，
-                # hook 里的 [:,-1,:] 与 Q 的 noun_pos 对齐，满足论文式(6)-(9)同位置假设。
-                gen_prefix = output_ids[:, input_token_len:input_token_len + pos + 1]
-                prefix_ids = torch.cat([self.input_ids, gen_prefix], dim=1)
-
-                with torch.no_grad():
-                    _ = self.model(
-                        prefix_ids,
-                        images=image_tensor.unsqueeze(0).half().cuda(),
-                        return_dict=True
-                    )
-
-                # 计算并保存该名词专属注意力头重要性（论文公式6：归一化 L2）
+                scores, activation = self._score_llava_noun(generated_ids, noun_position, token_id, pixels)
+                noun_activations.append(activation)
+                # Validate the actual requested K before writing a usable mask.
+                requested_k = int(getattr(self.args, 'top_neurons', 300))
+                _global_topk_mask(scores, requested_k)
+                indices = torch.argsort(scores.flatten(), descending=True, stable=True)
+                indices = indices[scores.flatten()[indices] > 0][:max(10000, requested_k)]
+                mm_neurons = [[int(i) // scores.shape[1], int(i) % scores.shape[1]] for i in indices]
                 head_alpha = self.compute_head_importance()
                 self.save_head_importance_for_noun(head_alpha, save_dir)
-
-                # 清除钩子
-                for h in hooks:
-                    h.remove()
-                torch.cuda.empty_cache()
-
-                # calculate scores of neurons (式(5) 的 Q^l(i,j) 基础贡献)
-                scores = torch.zeros((last_activation.shape[1], last_activation.shape[2])).half().cuda()
-                for layer in tqdm(range(last_activation.shape[1])):
-                    act = last_activation[pos, layer]
-                    prob = act.cuda() * projection[layer][:, token].flatten().cuda()
-                    scores[layer] += prob.flatten()
-
-                print(noun)
-
-                # ===================== 论文式(7)(8)(9)：注意力加权贡献 =====================
-                if w_out_col is not None:
-                    scores = self.compute_attention_weighted_scores(
-                        scores, head_alpha, self.head_outputs, w_out_col, lam=1.0
-                    )
-                else:
-                    print('[WARN] w_out_col 未构造，跳过注意力加权（仅 LLaVA 支持）')
-
-                top_index = scores.flatten().sort(descending=True, dim=0).indices[
-                            :10000]  # save top-10000 multi-modal neurons
-                top_pos = [(x.item() // scores.shape[1], x.item() % scores.shape[1]) for x in top_index]
-
-                results = {'caption': outputs, 'top_neurons': []}
-
-                # find multi-modal neurons
-                mm_neurons = []
-                for i, pos in enumerate(top_pos):
-                    mm_neurons.append([pos[0], pos[1]])
-                    if i < 10:
-                        print(
-                            f'Neuron: L{pos[0]}.u{pos[1]} \tScore: {round(scores[pos[0]][pos[1]].item(), 4)}\tTop 10 tokens: {total_top_words[pos[0]][pos[1]][:10]}')
-                        results['top_neurons'].append({'neuron': pos, 'tokens': total_top_words[pos[0]][pos[1]][:10],
-                                                       'score': scores[pos[0]][pos[1]].item()})
-
-                with open(f'{save_dir}/data.json', 'w+', encoding='utf-8') as f:
-                    f.write(json.dumps(results, indent=4, ensure_ascii=False))
-
+                results = {'caption': caption, 'top_neurons': [],
+                           'anchor': {'noun': noun, 'generated_position': noun_position,
+                                      'target_token_id': token_id, 'prediction_prefix_excludes_target': True},
+                           'scoring': 'Q=(lm_head[target]@down_proj)*SwiGLU; score=Q*(1+gamma)',
+                           'mask_normalization': 'positive global TopK score / sum(TopK scores)'}
+                for layer_idx, neuron_idx in mm_neurons[:10]:
+                    record = {'neuron': [layer_idx, neuron_idx], 'score': scores[layer_idx, neuron_idx].item()}
+                    if total_top_words is not None:
+                        record['tokens'] = total_top_words[layer_idx][neuron_idx][:10]
+                    results['top_neurons'].append(record)
+                with open(f'{save_dir}/data.json', 'w', encoding='utf-8') as handle:
+                    json.dump(results, handle, ensure_ascii=False, indent=2)
                 torch.save(mm_neurons, f'{save_dir}/mm_neurons')
-
-                # 保存前100/500神经元位置
-                self.save_neuron_positions(
-                    mm_neurons,
-                    scores.cpu(),
-                    save_dir,
-                    noun_name=noun
-                )
-
-                self.save_neuron_contribution_scores(
-                    scores=scores,
-                    mm_neurons=mm_neurons,
-                    save_dir=save_dir,
-                    noun_name=noun,
-                    top_k_list=[100, 200, 300, 400, 500, 1000, 800]
-                )
-
+                torch.save(scores, f'{save_dir}/attention_weighted_scores.pt')
+                torch.save(activation, f'{save_dir}/anchor_ffn_activation.pt')
+                counts = sorted(set([100, 200, 300, 400, 500, 800, 1000, requested_k]))
+                self.save_neuron_positions(mm_neurons, scores, save_dir, noun)
+                self.save_neuron_contribution_scores(scores, mm_neurons, save_dir, noun, counts)
                 torch.save(img_tensor, f'{save_dir}/image_tensor')
-                image = Image.fromarray(np.uint8(img_tensor.numpy())).convert('RGBA')
-                image.save(f'{save_dir}/image.png')
-
-                if self.args.model_type == 'llava':
-                    activations = torch.stack(self.model.activations)[:, self.patch_start:self.patch_end]
-
-                    # draw heatmap and binary mask
-                    for mean_num in [1, 10, 50, 100, 500, 1000]:
-                        mean_activation = torch.stack(
-                            [activations[x[0], :, x[1]].reshape(16, 16, 1) for x in mm_neurons[:mean_num]]).mean(
-                            dim=0).numpy()
-
-                        new_activation = bilinear_interpolation(mean_activation, img_tensor.shape[0],
-                                                                img_tensor.shape[1])
-
-                        new_activation_ = (new_activation - new_activation.min()) / (
-                                new_activation.max() - new_activation.min())
-                        heatmap = cv2.applyColorMap(np.uint8(255 * new_activation_), cv2.COLORMAP_JET)
-                        heatmap = cv2.cvtColor(heatmap, cv2.COLOR_BGR2RGB)
-                        heatmap = Image.fromarray(heatmap).convert('RGBA')
-                        heatmap.putalpha(int(0.5 * 255))
-                        new_image = Image.alpha_composite(image, heatmap).convert('RGB')
-                        new_image.save(f'{save_dir}/heatmap_average_{mean_num}.png')
-
-                        thres = np.percentile(new_activation, 95)
-                        pos = np.where(new_activation > thres)
-                        mask = Image.new('RGBA', (img_tensor.shape[0], img_tensor.shape[1]), (0, 0, 0, 200))
-                        mask_pixels = mask.load()
-                        for i, j in zip(pos[0], pos[1]):
-                            mask_pixels[j, i] = (255, 255, 255, 0)
-                        new_image = Image.alpha_composite(image, mask).convert('RGB')
-                        new_image.save(f'{save_dir}/mask_average_{mean_num}.png')
-
-                    for i in range(5):
-                        mm_neuron = mm_neurons[i]
-                        torch.save(activations[mm_neuron[0], :, mm_neuron[1]].float().half(),
-                                   f'{save_dir}/activation_L{mm_neuron[0]}_u{mm_neuron[1]}')
-                        activation = activations[mm_neuron[0], :, mm_neuron[1]].reshape(16, 16, 1).numpy()
-                        new_activation = bilinear_interpolation(activation, img_tensor.shape[0], img_tensor.shape[1])
-
-                        new_activation_ = (new_activation - new_activation.min()) / (
-                                new_activation.max() - new_activation.min())
-                        heatmap = cv2.applyColorMap(np.uint8(255 * new_activation_), cv2.COLORMAP_JET)
-                        heatmap = cv2.cvtColor(heatmap, cv2.COLOR_BGR2RGB)
-                        heatmap = Image.fromarray(heatmap).convert('RGBA')
-                        heatmap.putalpha(int(0.5 * 255))
-                        new_image = Image.alpha_composite(image, heatmap).convert('RGB')
-                        new_image.save(f'{save_dir}/heatmap_L{mm_neuron[0]}_u{mm_neuron[1]}.png')
-
-                        thres = np.percentile(new_activation, 95)
-                        pos = np.where(new_activation > thres)
-                        mask = Image.new('RGBA', (img_tensor.shape[0], img_tensor.shape[1]), (0, 0, 0, 200))
-                        mask_pixels = mask.load()
-                        for i, j in zip(pos[0], pos[1]):
-                            mask_pixels[j, i] = (255, 255, 255, 0)
-                        new_image = Image.alpha_composite(image, mask).convert('RGB')
-                        new_image.save(f'{save_dir}/mask_L{mm_neuron[0]}_u{mm_neuron[1]}.png')
-
-            if 0 < self.args.max_num <= cnt - self.args.start + 1 or self.args.end <= cnt:
+                display.save(f'{save_dir}/image.png')
+                if getattr(self.args, 'cal_activations', False):
+                    self._save_llava_heatmaps(mm_neurons, img_tensor, save_dir)
+            if noun_activations:
+                torch.save(torch.stack(noun_activations), f'{sample_dir}/last_activation')
+            processed += 1
+            if (0 < self.args.max_num <= cnt - self.args.start + 1) or self.args.end <= cnt:
                 break
+        print(f"avg time: {(time.perf_counter() - start_time) / max(processed, 1)}")
 
-        end = time.perf_counter()
-        print(f"avg time: {(end - start) / cnt}")
+    def _save_llava_heatmaps(self, mm_neurons, img_tensor, save_dir):
+        """Visualization only; never used to derive scores or training masks."""
+        base = Image.fromarray(np.uint8(img_tensor.numpy())).convert('RGBA')
+        def save_map(values, heat_path, mask_path):
+            count = values.numel()
+            side = math.isqrt(count)
+            if side * side != count:
+                raise ValueError(f"Expected a square image patch grid, got {count} tokens")
+            grid = values.reshape(side, side).numpy()
+            resized = cv2.resize(grid, (base.width, base.height), interpolation=cv2.INTER_LINEAR)
+            scale = float(resized.max() - resized.min())
+            normalized = (resized - resized.min()) / scale if scale > 0 else np.zeros_like(resized)
+            heat = cv2.cvtColor(cv2.applyColorMap(np.uint8(255 * normalized), cv2.COLORMAP_JET), cv2.COLOR_BGR2RGB)
+            overlay = Image.fromarray(heat).convert('RGBA')
+            overlay.putalpha(127)
+            Image.alpha_composite(base, overlay).convert('RGB').save(heat_path)
+            alpha = np.where(resized > np.percentile(resized, 95), 0, 200).astype(np.uint8)
+            shade = np.zeros((base.height, base.width, 4), dtype=np.uint8)
+            shade[:, :, 3] = alpha
+            Image.alpha_composite(base, Image.fromarray(shade, 'RGBA')).convert('RGB').save(mask_path)
+        for number in [1, 10, 50, 100, 500, 1000]:
+            selected = mm_neurons[:number]
+            values = torch.stack([self.patch_activations[layer][:, neuron] for layer, neuron in selected]).mean(dim=0)
+            save_map(values, f'{save_dir}/heatmap_average_{number}.png', f'{save_dir}/mask_average_{number}.png')
+        for layer, neuron in mm_neurons[:5]:
+            values = self.patch_activations[layer][:, neuron]
+            torch.save(values, f'{save_dir}/activation_L{layer}_u{neuron}')
+            save_map(values, f'{save_dir}/heatmap_L{layer}_u{neuron}.png', f'{save_dir}/mask_L{layer}_u{neuron}.png')
 
     def save_neuron_positions(self, mm_neurons, scores, save_dir, noun_name=""):
         """
@@ -875,45 +717,31 @@ class trainer:
         return counts_to_save
 
     def save_neuron_contribution_scores(self, scores, mm_neurons, save_dir, noun_name="", top_k_list=None):
-        """
-        仅保存TopK神经元的贡献值分数到TXT文件（按分数从高到低）
-        新增：每行添加归一化分数（线性归一化，最大值=1）
-        """
+        """Write compatible position/weight TXT files using the paper's sum normalization."""
         score_dir = f"{save_dir}/contribution_scores"
         create_dir(score_dir)
-
-        neuron_scores = []
-        for layer_idx, neuron_idx in mm_neurons:
-            score_value = scores[layer_idx][neuron_idx].item()
-            neuron_scores.append({
-                "position": f"{layer_idx}_{neuron_idx}",
-                "layer": layer_idx,
-                "neuron": neuron_idx,
-                "score": score_value
-            })
-
-        for top_k in top_k_list:
-            current_top_k = min(top_k, len(neuron_scores))
-            top_neurons = neuron_scores[:current_top_k]
-
-            if current_top_k > 0:
-                max_score = max([item["score"] for item in top_neurons])
-                max_score = max_score if max_score > 0 else 1e-8
-            else:
-                max_score = 1e-8
-
+        for top_k in (top_k_list or [int(getattr(self.args, 'top_neurons', 300))]):
+            try:
+                indices, mask = _global_topk_mask(scores, int(top_k))
+            except ValueError as error:
+                print(f"[AW-NeuSFT] Do not export Top-{top_k}: {error}")
+                continue
+            records = []
             txt_file = f"{score_dir}/top{top_k}_scores_{noun_name}.txt"
-
-            with open(txt_file, 'w', encoding='utf-8') as f:
-                f.write(f"# Top{current_top_k} 神经元贡献值分数（{noun_name}）\n")
-                f.write(f"# 格式：排名  神经元位置  原始分数（保留6位小数）  归一化分数（保留6位小数）\n")
-                f.write("#" * 80 + "\n")
-                for idx, item in enumerate(top_neurons):
-                    normalized_score = item["score"] / max_score
-                    f.write(f"{item['position']}\t{normalized_score:.6f}\n")
-
-            print(f"✅ Top{current_top_k} 分数已保存至: {txt_file}")
-
+            with open(txt_file, 'w', encoding='utf-8') as handle:
+                handle.write(f"# AW-NeuSFT Eq.(10)-(11); K={top_k}; normalization=sum; noun={noun_name}\n")
+                handle.write("# layer_neuron\tsoft_update_coefficient; apply to AdamW update, not gradient\n")
+                for index in indices.tolist():
+                    layer, neuron = divmod(index, scores.shape[1])
+                    coefficient = mask[layer, neuron].item()
+                    handle.write(f"{layer}_{neuron}\t{coefficient:.17g}\n")
+                    records.append({'layer': layer, 'neuron': neuron,
+                                    'score': scores[layer, neuron].item(), 'coefficient': coefficient})
+            with open(f'{txt_file}.json', 'w', encoding='utf-8') as handle:
+                json.dump({'format': 'aw_neusft_mask_v1', 'normalization': 'sum',
+                           'top_k': int(top_k), 'noun': noun_name,
+                           'shape': list(scores.shape), 'neurons': records}, handle, ensure_ascii=False, indent=2)
+            print(f"Top-{top_k} normalized update coefficients saved: {txt_file}")
         return score_dir
 
     def _algorithm1_knowledge_editing_with_real_activations(self, state_dict, mm_neurons, W_u,
